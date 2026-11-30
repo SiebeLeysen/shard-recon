@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+# Invert the Rician mean: for a (denoised) magnitude signal D ~ E[M] with M ~ Rice(A, sigma), solve E[M](A) = D for A.
+# E[M] = sigma sqrt(pi/2) L_{1/2}(-A^2 / (2 sigma^2)); signals below the floor sigma sqrt(pi/2) map to 0.
+#
+# Usage: rician_correct input.mif sigma|sigma.mif output.mif
+# Use the noise level of the RAW magnitude data (the floor is set by it), in the units of the input.
+import os, sys
+import numpy as np
+from scipy.special import i0e, i1e
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mifio import read_mif, write_mif_like
+def rice_mean(a, s):
+    x = a*a/(4*s*s)
+    return s*np.sqrt(np.pi/2)*((1+2*x)*i0e(x) + 2*x*i1e(x))
+def correct(D, s):
+    grid = (np.concatenate([np.linspace(0, 10, 3001), np.linspace(10.01, 60, 2000)]))
+    m = rice_mean(grid, 1.0)
+    r = D/s
+    out = np.interp(r, m, grid, left=0.0)            # monotone inversion
+    big = r > m[-1]
+    out[big] = np.sqrt(np.maximum(r[big]**2 - 1.0, 0))  # high SNR: E[M] ~ sqrt(A^2 + sigma^2)
+    return out*s
+if __name__ == '__main__':
+    inp, sigma, outp = sys.argv[1], sys.argv[2], sys.argv[3]
+    D = read_mif(inp)
+    try:
+        s = float(sigma) * np.ones(D.shape[:3])
+    except ValueError:                                  # sigma map (3-D image on the same grid)
+        s = read_mif(sigma)
+    s = np.where(np.isfinite(s) & (s > 0), s, np.nan)[..., None] * np.ones(D.shape)
+    out = np.where(np.isfinite(s), correct(D, np.nan_to_num(s, nan=1.0)), D)
+    tmp = outp + '.tmp.mif'
+    write_mif_like(inp, out, tmp)
+    # keep the input's header entries (gradient table, phase encoding, ...)
+    import subprocess
+    subprocess.run(['mrconvert', '-quiet', '-force', tmp, outp, '-copy_properties', inp], check=True); os.remove(tmp)

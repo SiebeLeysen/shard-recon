@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Slice-to-volume motion correction and reconstruction (SHARD) for multi-dimensional dMRI, with LoRE-SD responses.
+
+Runs the SHARD pipeline (Christiaens et al., NeuroImage 2021; commands from shard-recon, branch lore-basis: dwirecon,
+msshsvd, dwisliceoutliergmm, dwislicealign, motionfilter, mrfieldunwarp, mssh2amp) on data acquired with several
+b-values, b-tensor shapes and echo times.
+
+Shells. SHARD groups volumes by b-value only and never uses the b-value physically, so every (b, b_delta, TE)
+combination gets its own placeholder b-value (200, 500, 800, ...); the true table is used again after reconstruction.
+
+Signal representation (--basis).
+  response (default): the voxel-wise LoRE-SD factorisation inside SHARD's forward model (dwirecon -response). Each
+      voxel has its own LoRE-SD response R(x, shell, l) (from --lore-rf, a LoRE-SD fit to the uncorrected data);
+      SHARD reconstructs one spherical function per voxel (the ODF up to scale; lmax 6: 28 coefficients for all
+      shells), and every shell's signal is R times that function. SHARD's spatial smoothing is off by default here.
+      With --joint, the response is estimated jointly with the ODF from the scattered slices (dwirecon -atoms: a
+      non-negative mixture of LoRE-SD's atoms per voxel, written by loreatoms) and carried from epoch to epoch.
+  shard: SHARD's own scheme, independent SH per shell (lmax from the number of volumes), re-estimated by SVD of the
+      reconstruction every epoch (msshsvd), with SHARD's smoothing.
+
+Each epoch (two volume-level epochs, then slice-level, with decreasing smoothing of the registration target):
+  [unwarp with the field map] -> reconstruct (dwirecon, current motion and slice weights; warm start) -> registration
+  target (smoothed, rank-reduced reconstruction, or the reconstruction itself with --reg-target raw) -> slice outlier
+  weights (--outliers: robust by default) -> register slices or multiband groups (dwislicealign) -> filter the motion
+  traces (motionfilter).
+The final reconstruction is evaluated for every original encoding (mssh2amp) on the input grid: a motion- and
+outlier-corrected DWI (dwi_shard.mif), on which LoRE-SD and microfit are run with the true gradient table.
+
+Slice-level correction needs the ORIGINAL (not yet motion-corrected or resampled) data and the acquisition's
+multiband factor and slice order; on data that were already resampled, use --volume-only.
+
+Usage:
+  dwimotioncorrect_lore dwi.mif grad.txt mask.mif outdir --lore-rf rf.mif [--joint] [--mb 2] [--sorder 2,1]
+                [--field fieldmap --fidx 1] [--sigma 3.5] [--epochs default|long|short] [--basis shard]
+Requires the other commands of this shard-recon build (found next to this script, or --shard-bin), MRtrix3, python3 with
+numpy and scipy.
+"""
+import argparse, json, os, shutil, subprocess, sys
+import numpy as np
+
+HERE = os.path.dirname (os.path.abspath (__file__))
+sys.path.insert (0, HERE)
+from mifio import read_mif, write_mif_like
+
+EPOCHS = { 'default': [ {'svr': False, 'reg-scale': 3.0}, {'svr': False, 'reg-scale': 2.4}, {'reg-scale': 1.9},
+                        {'reg-scale': 1.5}, {'reg-scale': 1.2}, {'rec-iter': 10} ],
+           'long':    [ {'svr': False, 'reg-scale': 3.0}, {'svr': False, 'reg-scale': 2.4}, {'reg-scale': 1.9},
+                        {'reg-scale': 1.5}, {'reg-scale': 1.2}, {'reg-scale': 1.0}, {'reg-scale': 0.8}, {'rec-iter': 10} ],
+           'short':   [ {'svr': False, 'reg-scale': 2.4}, {'reg-scale': 1.5}, {'rec-iter': 10} ] }
+GLOBAL = { 'rec-reg': 0.005, 'rec-zreg': 0.001, 'svr': True, 'rec-iter': 3, 'reg-iter': 10, 'reg-scale': 1.0, 'lbreg': 0.001 }
+
+
+def shells_of (grad):
+  keys, idx = [], np.zeros (len (grad), int)
+  for v, g in enumerate (grad):
+    for k, (b, bd, te) in enumerate (keys):
+      if abs (g[3]-b) < 50 and abs (g[4]-bd) < 1e-2 and abs (g[5]-te) < 0.5: idx[v] = k; break
+    else:
+      keys.append ((g[3], g[4], g[5])); idx[v] = len (keys) - 1
+  return idx, keys
+
+
+def lore_response (rf_path, mask_path, keys_rf, keys, isotropic, lmax, zpad, template, out_path):
+  """Voxel-wise LoRE-SD response on the (z-padded) reconstruction grid, for dwirecon -response.
+
+  Shells are reordered to SHARD's order (`keys`), orders truncated to lmax, and l > 0 set to zero for isotropic
+  encodings (b = 0, spherical b-tensors). Each voxel's response is scaled to max_s |R(s, l=0)| = 1, so the
+  reconstructed coefficients carry the signal magnitude and SHARD's spatial regularisation keeps its scale. Voxels
+  without a valid response (outside the mask, padding, failed fits) take the response of the nearest valid voxel.
+  """
+  from scipy.ndimage import distance_transform_edt
+  R = read_mif (rf_path)[:, :, :, [keys_rf.index (k) for k in keys], :lmax//2+1].astype (np.float32)
+  R[:, :, :, np.array (isotropic, bool), 1:] = 0
+  R = np.pad (R, ((0, 0), (0, 0), (zpad, zpad), (0, 0), (0, 0)))
+  m = np.pad (read_mif (mask_path) > 0.5, ((0, 0), (0, 0), (zpad, zpad)))
+  R[~np.isfinite (R)] = 0
+  scale = np.abs (R[..., 0]).max (-1)
+  valid = m & (scale > 0)
+  R[valid] /= scale[valid][:, None, None]
+  _, (ix, iy, iz) = distance_transform_edt (~valid, return_indices=True)
+  R = R[ix, iy, iz]
+  write_mif_like (template, R, out_path)
+  return valid.mean ()
+
+
+def robust_slice_weights (E, shell, c=3.0):
+  """Slice weights from per-slice residuals E (slices x volumes), one-sided and calibrated on the data.
+
+  log E(z, v) = a(z) + b(shell of v) + r(z, v), fitted by median polish (a: slice position - brain coverage and
+  anatomy; b: shell - signal level and noise). r is scaled by its robust spread (1.4826 MAD); slices more than c
+  robust SDs above expectation are down-weighted smoothly, w = exp(-(z - c)^2 / 2); everything else keeps weight 1.
+  Unlike SHARD's two-component mixture, this does not split normal variation into two classes when there are few
+  or no outliers. Slices without residual (no brain) keep weight 1.
+  """
+  valid = E > 0
+  L = np.where (valid, np.log (np.where (valid, E, 1.0)), np.nan)
+  nsh = shell.max () + 1
+  a = np.zeros (E.shape[0]); b = np.zeros (nsh)
+  for _ in range (10):
+    a = np.nan_to_num (np.nanmedian (L - b[shell][None, :], axis=1))
+    b = np.array ([np.nanmedian (L[:, shell == k] - a[:, None]) if np.isfinite (L[:, shell == k]).any () else 0.0 for k in range (nsh)])
+  r = L - a[:, None] - b[shell][None, :]
+  rv = r[valid]
+  s = 1.4826 * np.median (np.abs (rv - np.median (rv)))
+  z = (r - np.median (rv)) / max (s, 1e-12)
+  W = np.where (valid & (z > c), np.exp (-0.5 * (np.where (valid, z, 0) - c)**2), 1.0)
+  return W
+
+
+def main ():
+  ap = argparse.ArgumentParser (description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  ap.add_argument ('dwi'); ap.add_argument ('grad'); ap.add_argument ('mask'); ap.add_argument ('outdir')
+  ap.add_argument ('--basis', choices=['response', 'shard'], default='response')
+  ap.add_argument ('--lore-rf', help='LoRE-SD response (rf.mif of a LoRE-SD fit to the uncorrected data), for --basis response')
+  ap.add_argument ('--lore-grad', help='gradient table the LoRE-SD fit used (defines its shell order; default: grad)')
+  ap.add_argument ('--mb', type=int, default=1); ap.add_argument ('--sorder', default=None)
+  ap.add_argument ('--ssp', default='1'); ap.add_argument ('--volume-only', action='store_true')
+  ap.add_argument ('--field', help='B0 field map in Hz (e.g. topup --fout), on the DWI grid; phase encoding must be in the DWI header')
+  ap.add_argument ('--fidx', type=int, default=0, help='index of the volume the field map is aligned to (default 0)')
+  ap.add_argument ('--cold-start', action='store_true',
+                  help="solve every reconstruction from zero instead of from the previous epoch's (SHARD default)")
+  ap.add_argument ('--rec-reg', type=float, default=None,
+                  help="dwirecon's spatial Laplacian regularisation (default: 0 with --basis response, else SHARD's 0.005). "
+                       "With the voxel-wise response, SHARD's smoothing doubled the signal error on motion-free simulated "
+                       "data (3.8 %% -> 8.2 %%) and blurred the ODFs (ACC 0.81 -> 0.70); the response already constrains "
+                       "each voxel (28 unknowns for 62 volumes)")
+  ap.add_argument ('--rec-zreg', type=float, default=None, help="dwirecon's slice-direction regularisation (default: 0 with --basis response, else 0.001)")
+  ap.add_argument ('--joint', action='store_true',
+                  help='with --basis response: estimate the response jointly with the ODF from the slices (dwirecon -atoms), '
+                       'starting from --lore-rf; the response is carried from epoch to epoch')
+  ap.add_argument ('--joint-from', type=int, default=1, help='first epoch (0-based) with response estimation (default 1: after the first registration)')
+  ap.add_argument ('--joint-alternate', type=int, default=1, help='response/ODF alternations per epoch (default 1; the last epoch uses 2)')
+  ap.add_argument ('--joint-final', type=int, default=2, help='response/ODF alternations in the last epoch (default 2)')
+  ap.add_argument ('--joint-steps', type=int, default=2, help='approximate Newton steps per response update (default 2)')
+  ap.add_argument ('--grid', default='7,7,7', help='LoRE-SD atom grid Da,Dr,T2 (must match the LoRE-SD run; default 7,7,7)')
+  ap.add_argument ('--reg-target', choices=['smooth', 'raw'], default='smooth',
+                  help="registration target: SHARD's smoothed, rank-reduced reconstruction (smooth, default) or the "
+                       "reconstruction itself (raw)")
+  ap.add_argument ('--reg-iter', type=int, default=None, help='registration iterations per slice group (SHARD default 10)')
+  ap.add_argument ('--outliers', choices=['robust', 'gmm', 'none'], default='robust',
+                  help="slice outlier weights: robust (default; one-sided, residuals modelled by slice position and "
+                       "shell, threshold --outlier-threshold robust SDs), gmm (SHARD's dwisliceoutliergmm; flagged up to "
+                       "a third of clean slices in simulation) or none")
+  ap.add_argument ('--outlier-threshold', type=float, default=3.0, help='robust SDs above which slices are down-weighted (default 3)')
+  ap.add_argument ('--zpad', type=int, default=4, help='slices of padding of the reconstruction grid in z (default 4)')
+  ap.add_argument ('--sigma', help='raw noise level (number or map): correct the Rician noise floor before reconstruction')
+  ap.add_argument ('--epochs', choices=list (EPOCHS), default='default'); ap.add_argument ('--lmax', type=int, default=6)
+  ap.add_argument ('--shard-bin', default=HERE, help='folder with the shard-recon commands (default: this script\'s folder)')
+  ap.add_argument ('--python', default=sys.executable); ap.add_argument ('--nthreads', type=int, default=0)
+  a = ap.parse_args ()
+
+  out = os.path.abspath (a.outdir); os.makedirs (out, exist_ok=True)
+  B = lambda c: os.path.join (a.shard_bin, c)
+  nthr = ['-nthreads', str (a.nthreads)] if a.nthreads else []
+  def run (*cmd):
+    print ('  $ ' + ' '.join (map (str, cmd))[:160], flush=True)
+    subprocess.run ([str (c) for c in cmd], check=True, cwd=out)
+
+  grad = np.loadtxt (a.grad); idx, keys = shells_of (grad); S = len (keys)
+  # placeholder b-values: one per (b, b_delta, TE); MRtrix orders shells by b, so shell k <-> keys[k]
+  bfake = 200.0 + 300.0 * np.arange (S)
+  g4 = np.c_[grad[:, :3], bfake[idx]]
+  np.savetxt (os.path.join (out, 'grad_shard.txt'), g4, fmt='%.8f')
+  src = os.path.abspath (a.dwi)
+  if a.sigma:
+    sig = a.sigma if not os.path.exists (a.sigma) else os.path.abspath (a.sigma)
+    run (a.python, os.path.join (HERE, 'rician_correct'), src, sig, 'floorcorrected.mif'); src = 'floorcorrected.mif'
+  run ('mrconvert', '-quiet', '-force', src, 'in.mif', '-grad', 'grad_shard.txt')
+  if a.field:
+    run ('mrconvert', '-quiet', '-force', os.path.abspath (a.field), 'field.mif')
+  run ('mrconvert', '-quiet', '-force', os.path.abspath (a.mask), 'mask.mif')
+  # reconstruction grid padded in z: slices that move near the edge of the field of view are otherwise sampled
+  # outside the grid (dwirecon crashes); the result is regridded to the input grid at the end
+  run ('mrgrid', '-quiet', '-force', 'mask.mif', 'pad', '-axis', 2, '%d,%d' % (a.zpad, a.zpad), 'mask_recon.mif')
+  with open (os.path.join (out, 'shells.json'), 'w') as f:
+    json.dump ([{'placeholder_b': float (bfake[k]), 'b': k_[0], 'b_delta': k_[1], 'TE': k_[2], 'volumes': int ((idx == k).sum ())}
+                for k, k_ in enumerate (keys)], f, indent=1)
+
+  isotropic = [k_[0] < 50 or abs (k_[1]) < 1e-6 for k_ in keys]
+  counts = [(idx == k).sum () for k in range (S)]
+  def lmax_for (nvol):                                 # SHARD's rule: >= 30 % oversampling
+    for l in range (a.lmax, -1, -2):
+      if (l+1)*(l+2)/2 * 1.3 <= nvol: return l
+    return 0
+  lmaxes = [0 if iso else lmax_for (c) for iso, c in zip (isotropic, counts)]
+
+  rfs = []
+  if a.basis == 'response':
+    if not a.lore_rf: raise SystemExit ('--basis response needs --lore-rf')
+    _, keys_rf = shells_of (np.loadtxt (a.lore_grad) if a.lore_grad else grad)
+    frac = lore_response (a.lore_rf, a.mask, keys_rf, keys, isotropic, a.lmax, a.zpad,
+                          os.path.join (out, 'mask_recon.mif'), os.path.join (out, 'response.mif'))
+    if a.joint:
+      np.savetxt (os.path.join (out, 'shells_table.txt'), np.array (keys), fmt='%.6f')
+      gda, gdr, gt2 = a.grid.split (',')
+      run (B ('loreatoms'), 'shells_table.txt', 'atoms.txt', '-lmax', a.lmax,
+           '-grid_da', gda, '-grid_dr', gdr, '-grid_t2', gt2, '-force', '-quiet')
+    print ('LoRE-SD voxel-wise response: lmax %d, %d coefficients per voxel for %d volumes; %.0f %% of the grid has its '
+           'own response, the rest takes the nearest one' % (a.lmax, (a.lmax+1)*(a.lmax+2)//2, len (grad), 100*frac), flush=True)
+  elif a.basis == 'shard':
+    for k in range (S):
+      M = np.zeros ((S, lmaxes[k]//2+1)); M[k, :] = 1
+      fn = 'rf%d.txt' % (k+1); np.savetxt (os.path.join (out, fn), M, fmt='%g'); rfs.append (fn)
+  # orders of the rank-reduced registration target (SHARD: 4, 2, 0), capped at the highest order the reconstruction
+  # holds: with --basis shard on sparse protocols the per-shell model reaches only lmax 2
+  top = max (lmaxes) if a.basis == 'shard' else a.lmax
+  rlmax = [min (l, top) for l in (4, 2, 0)]
+  vox = [float (x) for x in subprocess.run (['mrinfo', 'in.mif', '-spacing'], capture_output=True, text=True, cwd=out).stdout.split ()[:2]]
+  vu = round (sum (vox) / 2, 1)
+  mb = 0 if a.volume_only else a.mb
+  motfilt = []
+  if a.sorder:
+    p, s = a.sorder.split (','); motfilt = ['-packs', p, '-shift', s]
+
+  epochs = EPOCHS[a.epochs]; last = len (epochs) - 1
+  data = 'in.mif'
+  for k, ep in enumerate (epochs):
+    c = {**GLOBAL, **ep}
+    if a.basis == 'response': c['rec-reg'] = c['rec-zreg'] = 0.0
+    if a.reg_iter is not None: c['reg-iter'] = a.reg_iter
+    if a.rec_reg is not None: c['rec-reg'] = a.rec_reg
+    if a.rec_zreg is not None: c['rec-zreg'] = a.rec_zreg
+    if a.cold_start or k == 0: c['rec-iter'] = max (c['rec-iter'], 10)   # solving from zero needs more CG iterations
+    print ('epoch %d/%d' % (k+1, len (epochs)), flush=True)
+    if a.field:   # susceptibility unwarping, with the field moved along with the current motion estimate
+      fopt = ['-motion', 'motion.txt', '-fidx', a.fidx] if k > 0 else []
+      run (B ('mrfieldunwarp'), 'in.mif', 'field.mif', 'unwarped.mif', *fopt, '-force', '-quiet')
+      data = 'unwarped.mif'
+    rcmd = [B ('dwirecon'), data, 'recon-%d.mif' % k, '-spred', 'spred.mif', '-maxiter', c['rec-iter'], '-reg', c['rec-reg'],
+            '-zreg', c['rec-zreg'], '-ssp', a.ssp, '-lmax', a.lmax, '-template', 'mask_recon.mif', '-force', '-quiet', *nthr]
+    for r in rfs: rcmd += ['-rf', r]
+    if a.basis == 'response':
+      resp = 'response.mif' if not a.joint or k <= a.joint_from else 'response-%d.mif' % (k-1)
+      rcmd += ['-response', resp]
+      if a.joint and k >= a.joint_from:
+        rcmd += ['-atoms', 'atoms.txt', '-atommask', 'mask_recon.mif', '-alternate', a.joint_final if k == last else a.joint_alternate,
+                 '-atomsteps', a.joint_steps, '-response_out', 'response-%d.mif' % k]
+      if k == last: rcmd += ['-odf', 'odf_recon.mif']
+    if k > 0:
+      rcmd += ['-motion', 'motion.txt', '-weights', 'sliceweights.txt']
+      if not a.cold_start: rcmd += ['-init', 'recon-%d.mif' % (k-1)]
+    run (*rcmd)
+    if k == last: break
+    if a.basis == 'shard':
+      run (B ('msshsvd'), 'recon-%d.mif' % k, '-mask', 'mask_recon.mif', '-lmax', ','.join (map (str, sorted (lmaxes)[::-1])),
+           '-lbreg', c['lbreg'], *rfs, '-force', '-quiet')
+    target = 'rankredux.mif' if a.reg_target == 'smooth' else 'recon-%d.mif' % k
+    if a.reg_target == 'smooth':
+      run ('mrfilter', '-quiet', '-force', 'recon-%d.mif' % k, 'smooth', '-fwhm', round (vu * c['reg-scale'], 2), 'smooth-%d.mif' % k)
+      run (B ('msshsvd'), 'smooth-%d.mif' % k, '-mask', 'mask_recon.mif', '-lmax', ','.join (map (str, rlmax)), '-lbreg', c['lbreg'],
+           'redrf1.txt', 'redrf2.txt', 'redrf3.txt', '-proj', 'rankredux.mif', '-force', '-quiet')
+    wopt = ['-motion', 'motion.txt'] if k > 0 else []
+    # per-slice outlier weights (-mb 1): with multiband, a poorly covered edge slice would otherwise take its
+    # mid-brain partner slice down with it; slices with little brain in the mask carry little data: weight 1
+    run (B ('dwisliceoutliergmm'), data, 'spred.mif', '-mb', 1, '-mask', 'mask.mif', *wopt, 'sliceweights.txt',
+         '-export_error', 'slice_error.txt', '-force', '-quiet')
+    W = np.loadtxt (os.path.join (out, 'sliceweights.txt'))
+    if a.outliers == 'robust':
+      W = robust_slice_weights (np.loadtxt (os.path.join (out, 'slice_error.txt')), idx, a.outlier_threshold)
+    elif a.outliers == 'none':
+      W = np.ones_like (W)
+    cover = (read_mif (os.path.join (out, 'mask.mif')) > 0.5).sum ((0, 1))
+    W[cover < 0.25 * cover.max (), :] = 1.0
+    np.savetxt (os.path.join (out, 'sliceweights.txt'), W, fmt='%.6f')
+    svr = c['svr'] and not a.volume_only
+    rcmd = [B ('dwislicealign'), data, target, 'motion.txt', '-mask', 'mask.mif', '-maxiter', c['reg-iter'],
+            '-mb', mb if svr else 0, '-ssp', a.ssp, '-force', '-quiet', *nthr]
+    if k > 0: rcmd += ['-init', 'motion.txt']
+    run (*rcmd)
+    run (a.python, B ('motionfilter'), 'motion.txt', 'sliceweights.txt', 'motion.txt', '-medfilt', 5, *motfilt)
+    # each reconstruction / smoothed copy is ~1.5 GB for a full brain: keep only what the next epoch needs
+    for f in ['smooth-%d.mif' % k, 'recon-%d.mif' % (k-1), 'response-%d.mif' % (k-1)]:
+      if os.path.exists (os.path.join (out, f)): os.remove (os.path.join (out, f))
+
+  # corrected DWI: evaluate the final reconstruction for every original encoding (reference space)
+  run (B ('mssh2amp'), 'recon-%d.mif' % last, 'grad_shard.txt', 'dwi_recon_padded.mif', '-force', '-quiet')
+  run ('mrgrid', '-quiet', '-force', 'dwi_recon_padded.mif', 'regrid', '-template', 'mask.mif', '-interp', 'nearest', os.path.join (out, 'dwi_shard.mif'))
+  if a.basis == 'response' and a.joint:
+    run ('mrgrid', '-quiet', '-force', 'response-%d.mif' % last, 'regrid', '-template', 'mask.mif', '-interp', 'nearest', os.path.join (out, 'response_shard.mif'))
+  if a.basis == 'response':
+    run ('mrgrid', '-quiet', '-force', 'odf_recon.mif', 'regrid', '-template', 'mask.mif', '-interp', 'nearest', os.path.join (out, 'odf_shard.mif'))
+  shutil.copy (a.grad, os.path.join (out, 'grad_shard_true.txt'))
+  print ('done: %s (fit LoRE-SD to dwi_shard.mif with grad_shard_true.txt; motion in motion.txt, slice weights in sliceweights.txt)' % out)
+
+
+if __name__ == '__main__':
+  main ()
