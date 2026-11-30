@@ -10,7 +10,8 @@ all shells, with each shell's signal set by that voxel's response.
 
 - [Why a different signal model](#why-a-different-signal-model)
 - [Quick start](#quick-start)
-- [How it works](#how-it-works)
+- [How it works](#how-it-works): [signal model](#signal-model) · [what is optimised](#what-is-optimised) ·
+  [the epoch loop](#the-epoch-loop) · [the joint model](#the-joint-model)
 - [Simulation examples](#simulation-examples)
 - [In vivo](#in-vivo)
 - [Options](#options) · [Outputs](#outputs)
@@ -107,6 +108,74 @@ SHARD's forward model is unchanged: rigid motion per slice group, slice profile,
 field map. It maps this 4-D representation to each acquired slice, so the reconstruction is a linear least-squares
 problem in c for a fixed R, and in w for a fixed c.
 
+### What is optimised
+
+![The objective and how it is minimised](objective.svg)
+
+There is **one objective**, and the slice motion is one of its unknowns:
+
+$$\min_{\theta,\; c,\; w \ge 0}\; \sum_i \omega_i \Big(y_i - \big[P(\theta_{g(i)})\, S(c, w)\big]_i\Big)^2$$
+
+- **y<sub>i</sub>:** one measured sample, a voxel of one slice of one volume.
+- **θ<sub>g</sub>:** the rigid motion of slice group g (the slices of one multiband shot). It sits *inside* the forward
+  operator P: it decides where in the brain the slice cut, and how its encoding direction is rotated relative to the
+  tissue.
+- **S(c, w):** the single motion-free brain, ODF × response, defined above.
+- **ω<sub>i</sub>:** the slice weights.
+
+In words: find one brain and one set of slice positions such that re-cutting the brain at those positions reproduces
+what the scanner measured.
+
+**How does it know a slice was moved correctly?** Through redundancy and a restrictive model. Every part of the
+brain is measured many times: by different volumes, at different times and slice positions, in different encodings.
+All these measurements must be explained by *one* brain, with one ODF and one response per voxel for all shells.
+- If every slice is placed where it was really acquired, the measurements agree with each other, one brain explains
+  them all, and the misfit drops to the noise level.
+- If a slice is placed wrongly, it shows anatomy that disagrees with the slices around it. No single brain fits both,
+  and that slice's misfit grows. Moving it back lowers the misfit.
+
+Nothing in the objective defines "correct" explicitly: the correct motion is simply the one at which all data are
+mutually consistent. This only works because the model is *restrictive*. If every volume could have its own image,
+any motion would fit perfectly and the data would say nothing about motion. SHARD's per-shell model on sparse data
+comes close to that: with 11 of 13 shells at l = 0, a misplaced slice is easily absorbed. One ODF per voxel for all
+62 volumes leaves little room to absorb it, which is also why the registration itself improves. Panel d of the
+figure in [Simulation examples](#what-motion-does-to-the-data) shows the misfit of a real slice as a function of
+its assumed position.
+
+**Why the steps alternate.** Alternating changes nothing about *what* is optimised; it is how the objective is
+minimised. Jointly, the problem is hard:
+- it is non-convex in θ, because the slice position enters through image interpolation;
+- it is bilinear in c and w, because R × c has a scale ambiguity;
+- the unknowns are badly scaled against each other (millimetres, ODF coefficients, atom weights).
+
+With all blocks but one held fixed, though, every sub-problem is easy and has a reliable solver:
+
+| Block | Held fixed | Sub-problem | Solver |
+|---|---|---|---|
+| θ motion | brain | 6 parameters per slice group, all groups independent | Gauss-Newton registration (step D) |
+| c ODF | θ, w, ω | linear least squares over the whole brain (convex) | conjugate gradients (step A) |
+| w response | θ, c, ω | a small non-negative least-squares problem per voxel (convex) | approximate Newton + line search (step A, `--joint`) |
+| ω weights | everything | not optimised: the minimum would be all weights 0 | robust outlier rule (step C) |
+
+This is block-coordinate descent. Each step lowers (or keeps) the same objective, and it also breaks the
+chicken-and-egg problem: placing a slice needs the brain, and building the brain needs the slice positions. There
+are two nested loops:
+- **outer (the epochs):** brain ⇄ motion. This is how the motion gets corrected.
+- **inner (inside step A, only with `--joint`):** ODF ⇄ response, with the motion held fixed.
+
+Two deliberate deviations keep this robust:
+- **Registration uses a smoothed, low-rank copy of the brain** rather than the reconstruction itself. With a sharp
+  target, the misfit has many local minima in θ. Smoothing widens the basin of attraction. The smoothing shrinks
+  over the epochs (FWHM 3 → 1.2 voxels), and the first two rounds move only whole volumes (coarse to fine).
+  Registering to the unsmoothed reconstruction (`--reg-target raw`) was worse in simulation.
+- **The weights are a rule, not a free unknown**, so a corrupted slice (e.g. with signal dropout) cannot pull the
+  brain or the motion towards itself.
+
+**What the objective cannot determine.** Shifting all slices and the brain together leaves the objective unchanged,
+so motion is defined relative to a reference frame. Initialisation fixes that frame: the first volume, or the volume
+the field map is aligned to. There is also no guarantee of the global minimum. With very large or fast motion, a
+slice can lock onto a wrong but locally consistent position.
+
 ### The epoch loop
 
 The default schedule has six epochs. The first five each run steps A to E: two at the volume level, then three per
@@ -125,12 +194,54 @@ voxels).
 
 ![Stage-by-stage comparison with SHARD](img/pipeline_compare.png)
 
-### Why joint response estimation matters
+### The joint model
 
-The response that starts the loop comes from LoRE-SD on the *uncorrected* data, so it carries the motion blur of
-that data. With the response fixed, the ODF absorbs everything. Re-estimating R from the scattered,
-motion-corrected slices removes most of that bias. Within each voxel, the split between R and c has one scale
-ambiguity, which the normalisation fixes.
+`--joint` is the default recommendation and the best variant in every simulation. It differs from the fixed
+variant only in step A.
+
+**Fixed response.** R comes from LoRE-SD on the *uncorrected* data and never changes; step A solves only for c.
+That response is blurred by the motion it was fitted through. With R fixed:
+- the reconstruction can only be "this R × some ODF", so the motion bias in R appears in every predicted shell, and
+  the ODF has to absorb the mismatch;
+- the registration target inherits the same bias, so slices are aligned to a slightly wrong reference, and the
+  "most consistent" positions it steers towards are slightly wrong too.
+
+**Joint response.** From the second epoch on, step A alternates between two convex steps with the motion held fixed:
+1. **ODF step (R fixed):** linear least squares for c over the whole brain, solved by conjugate gradients and
+   warm-started from the previous solution.
+2. **Response step (c fixed):** the exact gradient with respect to R comes from the adjoint of the forward operator.
+   It uses a second mapping, in which R is the unknown and the ODF is held fixed. Each voxel then gets a local
+   quadratic model from the volumes it contributes to, which turns the update into a small NNLS problem in its 163
+   atom weights (all voxels in parallel). The update is accepted only after a line search on the true objective, so
+   the misfit cannot increase.
+3. **Fix the scale:** R × c is unchanged when R doubles and c halves, so each voxel is rescaled to
+   max<sub>s</sub> R(s, 0) = 1, and c carries the magnitude.
+
+By default, this runs 1 alternation of 2 Newton steps per epoch, and 2 alternations in the final reconstruction.
+The response is carried from epoch to epoch. It starts after the first registration, so it does not learn from badly
+misaligned data. As the slices line up, the response sharpens; as the response sharpens, the registration target
+improves.
+
+**Effect** (sparse simulation, fixed → joint):
+
+| | Signal error | Residual motion, 95th (mm) | Response error, l = 0 |
+|---|---|---|---|
+| Fixed response | 12.1 % | 0.78 | 14.4 % |
+| Joint response | 9.4 % | 0.59 | 11.5 % |
+| Ceiling: response from motion-free data | 5.6 % | 0.41 | 7.5 % |
+
+The joint estimate closes about half of the gap between the fixed response and the ceiling. The robust outlier rule
+adds no further accuracy, but cuts the share of clean slices that are wrongly down-weighted (14 → 9 % sparse,
+33 → 13 % dense).
+
+**What it cannot do.**
+- **Identifiability:** each voxel has 163 atom weights but only 62 measurements over 13 shells. NNLS keeps the
+  weights sparse and non-negative, so the broad shape of the response is identified, not fine distinctions between
+  similar atoms.
+- **ODF sharpness:** response and ODF can trade sharpness, and the joint solution ends up slightly too isotropic at
+  high orders (WM |l<sub>4</sub>| 0.38 against 0.54 in the truth).
+- **Cost:** each response step adds a forward and adjoint pass plus the per-voxel NNLS, so it runs a few steps per
+  epoch rather than to convergence.
 
 ---
 
@@ -155,6 +266,21 @@ Every shot (multiband slice pair) is simulated with its own rotated encoding and
 
 ![Simulated motion](img/motion_traces.png)
 
+### What motion does to the data
+
+![What motion does to the data, and the misfit of a displaced slice](img/doc_motion.png)
+
+- **a, b.** A sagittal view of the truth and of the measured data. Every row of the image is one acquired slice.
+  Slices acquired while the head was displaced show the wrong anatomy, so smooth structures break into steps (most
+  visible at the top of the brain and around the corpus callosum).
+- **c.** The b = 0 signal along the dashed line. The uncorrected data (grey) jump away from the truth (black) where
+  slices were displaced. SHARD default (blue) removes most jumps but stays off around the corpus callosum
+  (z ≈ 20–27). The LoRE-SD pipeline (yellow) follows the truth closely.
+- **d.** The registration misfit of one slice that was acquired 3 slices above its nominal position, as a function of
+  where it is assumed to be. The misfit is lowest where the slice was really acquired. Against a sharp target, the
+  curve has small local minima; against the smoothed target used in the early epochs, it is smooth, so the search
+  slides into the right minimum. This panel is computed on the simulated truth, as a stand-in for the reconstruction.
+
 Accuracy is measured against the noise-free, motion-free truth:
 - signal error (relative RMSE);
 - residual motion per shot, after removing the global frame offset;
@@ -178,10 +304,17 @@ On the sparse protocol, SHARD's default ODFs are *worse than not correcting at a
 13 shells at l = 0, its reconstruction has almost no angular detail. The LoRE-SD pipeline halves the signal error
 and brings the ODF close to that of motion-free data (0.79 vs 0.82). All methods found every simulated dropout.
 
-![Sparse simulation: slices](img/slices_sparse.png)
+![Sparse simulation: images and error maps](img/doc_sparse.png)
 
-The uncorrected sagittal view shows the slice-to-slice jumps of the transient events. SHARD default removes them
-but blurs the b = 2000 images; the joint LoRE-SD response keeps more detail.
+Sagittal views of two encodings, each with its absolute error against the noise-free truth (white = no error). The
+percentage in each error map is the relative error *in this slice*, so it differs from the whole-brain numbers in
+the table.
+- **Uncorrected:** the slice jumps show up as horizontal streaks in the error map.
+- **SHARD default:** the jumps are gone, but the b = 0 error barely drops (59 → 56 %). Its model cannot represent
+  this protocol, so the misfit is dominated by model error, mostly in the ventricles and cortex.
+- **Fixed response:** halves the error.
+- **Joint response:** halves it again. Only the ventricle edge and the cortex keep visible error.
+- **Ceiling:** a response from motion-free data leaves almost no structure in the error.
 
 ### Results: dense protocol (311 volumes)
 
@@ -197,7 +330,11 @@ but blurs the b = 2000 images; the joint LoRE-SD response keeps more detail.
 With enough volumes, SHARD default works, but the LoRE-SD pipeline is still more accurate on every measure except
 ODF sharpness: its WM |l<sub>4</sub>|/c<sub>00</sub> is 0.38, against 0.48 for SHARD and 0.54 for the truth.
 
-![Dense simulation: slices](img/slices_dense.png)
+![Dense simulation: images and error maps](img/doc_dense.png)
+
+With 311 volumes, SHARD default recovers most of the anatomy (b = 0 error 40 → 16 % in this slice). The joint
+LoRE-SD response still removes about a third of what is left (10 %). The fixed response is worse than SHARD at
+b = 0 here (20 %), with its error concentrated at the ventricle edge.
 
 ### All metrics at a glance
 
@@ -287,4 +424,5 @@ The simulation, every run above, the scores and the figures are produced by the 
 - `report/`, which makes the figures and the full PDF report.
 
 `rician_correct`, `mifio.py` and `src/dwi/micro/atoms.h` are copies of the microfit versions; keep them in sync.
-The overview figure is drawn by [`make_pipeline_svg.py`](make_pipeline_svg.py).
+The two diagrams are drawn by [`make_pipeline_svg.py`](make_pipeline_svg.py) and
+[`make_objective_svg.py`](make_objective_svg.py); the `doc_*` figures come from microfit's `report/doc_figures.py`.

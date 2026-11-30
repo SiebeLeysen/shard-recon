@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker>
+<style>.t{font-size:15px;font-weight:700;fill:#1d1d1f}.s{font-size:12px;fill:#3a3a3c}.m{font-size:11px;fill:#6e6e73}
+.h{font-size:13px;font-weight:700;fill:#6e6e73;letter-spacing:.08em}.eq{font-size:22px;fill:#1d1d1f;font-family:Georgia,serif}
+.lab{font-size:11px;font-weight:700}</style></defs>
+<rect width="1000" height="700" fill="#fff"/>
+<text class="h" x="30" y="32">1 · ONE OBJECTIVE</text>
+<text class="s" x="500" y="52" text-anchor="middle">minimise over <tspan fill="#d4552b">θ</tspan>, <tspan fill="#1a8a66">c</tspan> and <tspan fill="#2a6fbf">w</tspan> ≥ 0:</text>
+<text class="eq" x="500" y="84" text-anchor="middle">Σ<tspan baseline-shift="sub" font-size="13">i</tspan> <tspan fill="#8a8984" font-style="italic">ω</tspan><tspan baseline-shift="sub" font-size="13"><tspan fill="#8a8984" font-style="italic">i</tspan></tspan> ( <tspan font-style="italic">y</tspan><tspan baseline-shift="sub" font-size="13">i</tspan> − [ P(<tspan fill="#d4552b" font-style="italic">θ</tspan><tspan baseline-shift="sub" font-size="13"><tspan fill="#d4552b" font-style="italic">g(i)</tspan></tspan>) · S(<tspan fill="#1a8a66" font-style="italic">c</tspan>, <tspan fill="#2a6fbf" font-style="italic">w</tspan>) ]<tspan baseline-shift="sub" font-size="13">i</tspan> )²</text>
+<text class="lab" x="152" y="116" text-anchor="middle" fill="#8a8984">ω  slice weight</text>
+<text class="m" x="152" y="132" text-anchor="middle">set by the outlier rule</text>
+<text class="lab" x="330" y="116" text-anchor="middle" fill="#1d1d1f">y  measured sample</text>
+<text class="m" x="330" y="132" text-anchor="middle">one voxel of one slice</text>
+<text class="lab" x="512" y="116" text-anchor="middle" fill="#d4552b">θ  motion of slice group g</text>
+<text class="m" x="512" y="132" text-anchor="middle">6 rigid parameters per shot</text>
+<text class="lab" x="720" y="116" text-anchor="middle" fill="#1a8a66">c  ODF per voxel</text>
+<text class="m" x="720" y="132" text-anchor="middle">28 SH coefficients, all shells</text>
+<text class="lab" x="880" y="116" text-anchor="middle" fill="#2a6fbf">w  response weights</text>
+<text class="m" x="880" y="132" text-anchor="middle">163 atoms per voxel, ≥ 0</text>
+<text class="s" x="500" y="160" text-anchor="middle">Re-cut one motion-free brain S at every slice's position θ (operator P) and compare with what the scanner measured.</text>
+<text class="h" x="30" y="206">2 · WHY THE MINIMUM IS AT THE TRUE MOTION</text>
+<rect x="30" y="218" width="455" height="196" rx="8" fill="#fafafa" stroke="#d1d1d6"/>
+<text class="t" x="46" y="244">Slices where they were acquired</text>
+<rect x="50" y="262" width="170" height="12" fill="#cfcfd4"/>
+<rect x="90" y="262" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="277" width="170" height="12" fill="#cfcfd4"/>
+<rect x="96" y="277" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="292" width="170" height="12" fill="#cfcfd4"/>
+<rect x="104" y="292" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="307" width="170" height="12" fill="#cfcfd4"/>
+<rect x="110" y="307" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="322" width="170" height="12" fill="#cfcfd4"/>
+<rect x="112" y="322" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="337" width="170" height="12" fill="#cfcfd4"/>
+<rect x="110" y="337" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="352" width="170" height="12" fill="#cfcfd4"/>
+<rect x="104" y="352" width="46" height="12" fill="#3a3a3c"/>
+<rect x="50" y="367" width="170" height="12" fill="#cfcfd4"/>
+<rect x="96" y="367" width="46" height="12" fill="#3a3a3c"/>
+<polyline points="113,268 119,283 127,298 133,313 135,328 133,343 127,358 119,373" fill="none" stroke="#1a8a66" stroke-width="2" stroke-dasharray="5 3"/>
+<text class="m" x="50" y="400">bars: slices (dark = ventricle); dashed: best single brain</text>
+<text class="s" x="244" y="280">All slices agree with one</text>
+<text class="s" x="244" y="298">smooth brain: a single ODF ×</text>
+<text class="s" x="244" y="316">response per voxel explains</text>
+<text class="s" x="244" y="334">every measurement.</text>
+<text class="m" x="244" y="358">misfit</text>
+<rect x="244" y="365" width="46" height="14" rx="3" fill="#1a8a66" fill-opacity=".85"/>
+<rect x="515" y="218" width="455" height="196" rx="8" fill="#fafafa" stroke="#d1d1d6"/>
+<text class="t" x="531" y="244">One slice placed in the wrong position</text>
+<rect x="535" y="262" width="170" height="12" fill="#cfcfd4"/>
+<rect x="575" y="262" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="277" width="170" height="12" fill="#cfcfd4"/>
+<rect x="581" y="277" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="292" width="170" height="12" fill="#cfcfd4"/>
+<rect x="589" y="292" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="307" width="170" height="12" fill="#cfcfd4"/>
+<rect x="595" y="307" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="322" width="170" height="12" fill="#cfcfd4"/>
+<rect x="623" y="322" width="46" height="12" fill="#3a3a3c"/>
+<rect x="531" y="320" width="178" height="16" fill="none" stroke="#d4552b" stroke-width="2"/>
+<rect x="535" y="337" width="170" height="12" fill="#cfcfd4"/>
+<rect x="595" y="337" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="352" width="170" height="12" fill="#cfcfd4"/>
+<rect x="589" y="352" width="46" height="12" fill="#3a3a3c"/>
+<rect x="535" y="367" width="170" height="12" fill="#cfcfd4"/>
+<rect x="581" y="367" width="46" height="12" fill="#3a3a3c"/>
+<polyline points="598,268 604,283 612,298 618,313 620,328 618,343 612,358 604,373" fill="none" stroke="#1a8a66" stroke-width="2" stroke-dasharray="5 3"/>
+<text class="m" x="535" y="400">bars: slices (dark = ventricle); dashed: best single brain</text>
+<text class="s" x="729" y="280">That slice shows ventricle where</text>
+<text class="s" x="729" y="298">all others show tissue: no single</text>
+<text class="s" x="729" y="316">brain fits both, the misfit grows.</text>
+<text class="s" x="729" y="334">Moving it back lowers the misfit.</text>
+<text class="m" x="729" y="358">misfit</text>
+<rect x="729" y="365" width="200" height="14" rx="3" fill="#d4552b" fill-opacity=".85"/>
+<text class="s" x="30" y="436">The model must be restrictive for this to work: if every volume could have its own image, any motion would fit. One ODF per voxel</text>
+<text class="s" x="30" y="452">for all 62 volumes leaves no room to absorb a misplaced slice, so misplacement shows up as misfit.</text>
+<text class="h" x="30" y="494">3 · MINIMISED ONE BLOCK AT A TIME (block-coordinate descent)</text>
+<rect x="30" y="506" width="205" height="122" rx="8" fill="#fff" stroke="#d4552b" stroke-width="1.8"/>
+<text class="t" x="44" y="530" fill="#d4552b">θ  motion</text>
+<text class="m" x="44" y="548">register (step D); others fixed</text>
+<text class="s" x="44" y="570">6 parameters per slice group,</text>
+<text class="s" x="44" y="585">all groups independent</text>
+<text class="s" x="44" y="600">non-convex: smoothed target,</text>
+<text class="s" x="44" y="615">coarse to fine</text>
+<rect x="275" y="506" width="205" height="122" rx="8" fill="#fff" stroke="#1a8a66" stroke-width="1.8"/>
+<text class="t" x="289" y="530" fill="#1a8a66">c  ODF</text>
+<text class="m" x="289" y="548">ODF step (A); others fixed</text>
+<text class="s" x="289" y="570">linear least squares over</text>
+<text class="s" x="289" y="585">the whole brain</text>
+<text class="s" x="289" y="600">convex: conjugate gradients,</text>
+<text class="s" x="289" y="615">warm start</text>
+<rect x="520" y="506" width="205" height="122" rx="8" fill="#fff" stroke="#2a6fbf" stroke-width="1.8"/>
+<text class="t" x="534" y="530" fill="#2a6fbf">w  response</text>
+<text class="m" x="534" y="548">response step (A, --joint); others fixed</text>
+<text class="s" x="534" y="570">small NNLS per voxel,</text>
+<text class="s" x="534" y="585">all voxels in parallel</text>
+<text class="s" x="534" y="600">convex: Newton + line search;</text>
+<text class="s" x="534" y="615">rescale R ↔ c</text>
+<rect x="765" y="506" width="205" height="122" rx="8" fill="#fff" stroke="#8a8984" stroke-width="1.8"/>
+<text class="t" x="779" y="530" fill="#8a8984">ω  weights</text>
+<text class="m" x="779" y="548">outlier rule (step C); others fixed</text>
+<text class="s" x="779" y="570">not optimised (the minimum</text>
+<text class="s" x="779" y="585">would be all weights 0):</text>
+<text class="s" x="779" y="600">down-weight slices > 3</text>
+<text class="s" x="779" y="615">robust SDs above expected</text>
+<path d="M132,628 C132,668 377,668 377,630" stroke="#555" stroke-width="1.4" fill="none" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<text class="s" x="140" y="684">outer loop (epochs): brain ⇄ motion</text>
+<path d="M400,628 C400,656 622,656 622,630" stroke="#2a6fbf" stroke-width="1.4" fill="none" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<text class="s" x="430" y="672" fill="#2a6fbf">inner loop (--joint): ODF ⇄ response</text>
+<text class="m" x="660" y="660">Each step lowers the same objective; each block</text>
+<text class="m" x="660" y="675">alone is easy, all blocks together are not.</text>
+</svg>
