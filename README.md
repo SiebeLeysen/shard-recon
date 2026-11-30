@@ -29,7 +29,8 @@ to the `PATH`.
 
 `dwimotioncorrect_lore` runs SHARD's motion, distortion and outlier correction with voxel-wise
 LoRE-SD responses inside the forward model, so that data with many (b, b_delta, TE) shells and few
-volumes per shell can be corrected. It starts from a LoRE-SD fit to the uncorrected data:
+volumes per shell can be corrected. **How it works, simulation results and all options:
+[docs/lore-sd](docs/lore-sd/README.md).** It starts from a LoRE-SD fit to the uncorrected data:
 
 ```
 lore_dwi2fod dwi.mif odf.mif fracs.mif rf.mif -grad grad.txt -mask mask.mif \
