@@ -67,8 +67,8 @@ lore_dwi2fod out/dwi_shard.mif corrected/odf.mif corrected/fracs.mif corrected/r
 **Inputs.**
 - `dwi.mif`: the *original* data. Denoising is fine, but use data that is not yet motion-corrected or resampled:
   slice-level correction needs the acquired slice geometry. If the data were already resampled, add `--volume-only`.
-- `grad.txt`: six columns, `x y z b b_delta TE`. For a 4-column table (single TE, linear encoding only), add the two
-  columns: `awk '{print $1, $2, $3, $4, 1, 80}' grad4.txt > grad6.txt` (any constant TE).
+- `grad.txt`: six columns, `x y z b b_delta TE`, or a conventional four-column `x y z b` table (linear encoding,
+  one echo time), which is used as is.
 - `mask.mif`: brain mask in the data's frame; dilate it by 1–2 voxels (`maskfilter mask.mif dilate -npass 2 …`).
 - `--mb`, `--sorder`: multiband factor and slice order (`2,1` is interleaved odd/even) of the acquisition.
 

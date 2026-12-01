@@ -50,6 +50,15 @@ EPOCHS = { 'default': [ {'svr': False, 'reg-scale': 3.0}, {'svr': False, 'reg-sc
 GLOBAL = { 'rec-reg': 0.005, 'rec-zreg': 0.001, 'svr': True, 'rec-iter': 3, 'reg-iter': 10, 'reg-scale': 1.0, 'lbreg': 0.001 }
 
 
+def load_grad (path):
+  """Gradient table: 6 columns (x y z b b_delta TE), or a conventional 4-column table (x y z b; linear encoding,
+  one echo time), which is padded with b_delta = 1 and TE = 0."""
+  G = np.atleast_2d (np.loadtxt (path))
+  if G.shape[1] == 4: G = np.c_[G, np.ones (len (G)), np.zeros (len (G))]
+  if G.shape[1] != 6: raise SystemExit ('gradient table %s: expected 4 or 6 columns, found %d' % (path, G.shape[1]))
+  return G
+
+
 def shells_of (grad):
   keys, idx = [], np.zeros (len (grad), int)
   for v, g in enumerate (grad):
@@ -156,7 +165,7 @@ def main ():
     print ('  $ ' + ' '.join (map (str, cmd))[:160], flush=True)
     subprocess.run ([str (c) for c in cmd], check=True, cwd=out)
 
-  grad = np.loadtxt (a.grad); idx, keys = shells_of (grad); S = len (keys)
+  grad = load_grad (a.grad); idx, keys = shells_of (grad); S = len (keys)
   # placeholder b-values: one per (b, b_delta, TE); MRtrix orders shells by b, so shell k <-> keys[k]
   bfake = 200.0 + 300.0 * np.arange (S)
   g4 = np.c_[grad[:, :3], bfake[idx]]
@@ -187,7 +196,7 @@ def main ():
   rfs = []
   if a.basis == 'response':
     if not a.lore_rf: raise SystemExit ('--basis response needs --lore-rf')
-    _, keys_rf = shells_of (np.loadtxt (a.lore_grad) if a.lore_grad else grad)
+    _, keys_rf = shells_of (load_grad (a.lore_grad) if a.lore_grad else grad)
     frac = lore_response (a.lore_rf, a.mask, keys_rf, keys, isotropic, a.lmax, a.zpad,
                           os.path.join (out, 'mask_recon.mif'), os.path.join (out, 'response.mif'))
     if a.joint:
