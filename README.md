@@ -44,8 +44,9 @@ dwimotioncorrect_lore dwi.mif grad.txt mask.mif outdir --lore-rf rf.mif --joint 
   input grid, with the true table in `outdir/grad_shard_true.txt`.
 - `--joint` estimates the response jointly with the ODF (`dwirecon -atoms`, atoms from `loreatoms`).
   Slice weights use a robust one-sided outlier rule (`--outliers robust`, default).
-- For data with large motion (e.g. fetal), keep SHARD's spatial regularisation:
-  `--rec-reg 0.005 --rec-zreg 0.001`.
+- For data with large motion (e.g. fetal), keep SHARD's spatial regularisation and smooth the response too:
+  `--rec-reg 0.005 --rec-zreg 0.001 --resp-reg 0.1` (`dwirecon -rreg`; without it the response rings at sharp
+  tissue boundaries).
 - `--basis shard --lmax 8 --outliers gmm` runs SHARD's own per-shell model through the same driver.
 - `rician_correct` (used by `--sigma`) and `mifio.py` are copies of the ones in
   microfit, and so is `src/dwi/micro/atoms.h`

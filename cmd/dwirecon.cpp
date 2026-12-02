@@ -87,6 +87,12 @@ void usage ()
   + Option ("atomsteps", "approximate Newton steps per response update (default: 3)")
     + Argument ("n").type_integer(1)
 
+  + Option ("rreg", "spatial smoothness of the response: each voxel's response is pulled towards the mean response "
+                    "of its 6 neighbours in -atommask, with a weight lambda relative to that voxel's data term "
+                    "(default: 0, no smoothing). Use it together with -reg / -zreg: the response then varies as "
+                    "smoothly as the ODF, which avoids banding at tissue boundaries.")
+    + Argument ("lambda").type_float(0.0)
+
   + Option ("response_out", "output the (final) voxel-wise response, same layout as -response")
     + Argument ("out").type_image_out()
 
@@ -635,6 +641,34 @@ void run ()
     vector<size_t> volshell (nvol);
     for (size_t v = 0; v < nvol; v++) volshell[v] = qbasis.get_shell(v*nshot);
     const size_t K = Kr.rows();
+    // response smoothing (-rreg): 6-neighbourhood within the atom mask, penalty lambda_a/2 |R_a - mean_nbr R|^2,
+    // with lambda_a relative to the voxel's data term; solved Jacobi-style (neighbour means fixed during a step)
+    const double rreg = get_option_value("rreg", 0.0);
+    const Eigen::MatrixXd KKt = Kr * Kr.transpose();
+    vector<vector<size_t>> nbr (atomvox.size());
+    if (rreg > 0) {
+      const ssize_t nx = rechdr.size(0), ny = rechdr.size(1), nz = rechdr.size(2);
+      vector<ssize_t> slot (nvox, -1);
+      for (size_t a = 0; a < atomvox.size(); a++) slot[atomvox[a]] = a;
+      for (size_t a = 0; a < atomvox.size(); a++) {
+        const ssize_t v = atomvox[a], i = v % nx, j = (v / nx) % ny, k = v / (nx*ny);
+        const ssize_t cand[6][3] = {{i-1,j,k},{i+1,j,k},{i,j-1,k},{i,j+1,k},{i,j,k-1},{i,j,k+1}};
+        for (auto& c : cand)
+          if (c[0] >= 0 && c[0] < nx && c[1] >= 0 && c[1] < ny && c[2] >= 0 && c[2] < nz) {
+            const ssize_t s = slot[c[0] + nx*(c[1] + ny*c[2])];
+            if (s >= 0) nbr[a].push_back(s);
+          }
+      }
+    }
+    Eigen::VectorXd lam = Eigen::VectorXd::Zero(atomvox.size());
+    Eigen::MatrixXd Rbar;                                      // atom voxels x nunk: neighbour mean of the current R
+    auto penalty = [&](const Eigen::VectorXf& Rvec) {
+      double p = 0;
+      if (rreg > 0)
+        for (size_t a = 0; a < atomvox.size(); a++)
+          p += 0.5 * lam[a] * (Rvec.segment(atomvox[a]*nunk, nunk).cast<double>() - Rbar.row(a).transpose()).squaredNorm();
+      return p;
+    };
     Eigen::VectorXf pred;
     if (getenv("DWIRECON_CHECK_ADJOINT")) {   // dot-product test of the response-step operator
       std::copy(x.data(), x.data() + x.size(), odfmat->data());
@@ -652,6 +686,15 @@ void run ()
         Eigen::VectorXf g;
         adjoint(yd - pred, g);                       // g = A^T W (y - A R) = -gradient wrt R
         Eigen::MatrixXd Wnew (Watoms.rows(), K);
+        if (rreg > 0) {                              // neighbour means of the current response, fixed for this step
+          Rbar.resize(atomvox.size(), nunk);
+          for (size_t a = 0; a < atomvox.size(); a++) {
+            Eigen::VectorXd s = Eigen::VectorXd::Zero(nunk);
+            for (size_t b : nbr[a]) s += Rv.segment(atomvox[b]*nunk, nunk).cast<double>();
+            if (nbr[a].empty()) Rbar.row(a) = Rv.segment(atomvox[a]*nunk, nunk).cast<double>().transpose();
+            else Rbar.row(a) = (s / double(nbr[a].size())).transpose();
+          }
+        }
         DWI::Micro::parallel_for(atomvox.size(), "response step " + str(it+1) + "." + str(st+1), [&](size_t a) {
           const size_t vox = atomvox[a];
           const float* c = odfmat->data() + vox*ncoefs;
@@ -668,11 +711,17 @@ void run ()
           H.diagonal().array() += 1e-6 * std::max(H.trace() / K, 1e-12);
           const Eigen::VectorXd grad = -(Kr * g.segment(vox*nunk, nunk).cast<double>());
           const Eigen::VectorXd wk = Watoms.row(a).transpose();
-          Wnew.row(a) = DWI::Micro::nnls(H, H * wk - grad).transpose();
+          Eigen::VectorXd rhs = H * wk - grad;
+          if (rreg > 0) {    // + lambda/2 |K^T w - Rbar|^2, lambda relative to the data term
+            lam[a] = rreg * H.trace() / std::max(KKt.trace(), 1e-12);
+            H += lam[a] * KKt; rhs += lam[a] * (Kr * Rbar.row(a).transpose());
+          }
+          Wnew.row(a) = DWI::Micro::nnls(H, rhs).transpose();
         });
         // line search on the true objective along w_k + alpha (w* - w_k) (stays non-negative)
         bool accepted = false;
         Eigen::VectorXf Rtry = Rv;
+        const double pen0 = penalty(Rv);             // objective = data misfit + response smoothness penalty
         for (double alpha = 1.0; alpha > 0.06; alpha *= 0.5) {
           for (size_t a = 0; a < atomvox.size(); a++) {
             const Eigen::VectorXd w = Watoms.row(a).transpose() + alpha * (Wnew.row(a) - Watoms.row(a)).transpose();
@@ -681,7 +730,7 @@ void run ()
           Eigen::VectorXf ptry;
           forward(Rtry, ptry);
           const double f = 0.5 * (yd - ptry).squaredNorm();
-          if (f < f0) {
+          if (f + penalty(Rtry) < f0 + pen0) {
             for (size_t a = 0; a < atomvox.size(); a++)
               Watoms.row(a) += alpha * (Wnew.row(a) - Watoms.row(a));
             Rv = Rtry; pred = ptry; f0 = f; accepted = true;

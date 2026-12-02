@@ -141,6 +141,11 @@ def main ():
   ap.add_argument ('--joint-alternate', type=int, default=1, help='response/ODF alternations per epoch (default 1; the last epoch uses 2)')
   ap.add_argument ('--joint-final', type=int, default=2, help='response/ODF alternations in the last epoch (default 2)')
   ap.add_argument ('--joint-steps', type=int, default=2, help='approximate Newton steps per response update (default 2)')
+  ap.add_argument ('--resp-reg', type=float, default=0.0,
+                  help='with --joint: spatial smoothness of the response (dwirecon -rreg; default 0). Pulls each '
+                       "voxel's response towards its neighbours' mean, relative to its data term. Use it together with "
+                       '--rec-reg / --rec-zreg (large motion): smoothing only the ODF makes the response compensate '
+                       'voxel by voxel, which gives bands at tissue boundaries')
   ap.add_argument ('--grid', default='7,7,7', help='LoRE-SD atom grid Da,Dr,T2 (must match the LoRE-SD run; default 7,7,7)')
   ap.add_argument ('--reg-target', choices=['smooth', 'raw'], default='smooth',
                   help="registration target: SHARD's smoothed, rank-reduced reconstruction (smooth, default) or the "
@@ -244,6 +249,7 @@ def main ():
       if a.joint and k >= a.joint_from:
         rcmd += ['-atoms', 'atoms.txt', '-atommask', 'mask_recon.mif', '-alternate', a.joint_final if k == last else a.joint_alternate,
                  '-atomsteps', a.joint_steps, '-response_out', 'response-%d.mif' % k]
+        if a.resp_reg > 0: rcmd += ['-rreg', a.resp_reg]
       if k == last: rcmd += ['-odf', 'odf_recon.mif']
     if k > 0:
       rcmd += ['-motion', 'motion.txt', '-weights', 'sliceweights.txt']

@@ -75,9 +75,10 @@ lore_dwi2fod out/dwi_shard.mif corrected/odf.mif corrected/fracs.mif corrected/r
 **Variants.**
 
 ```bash
-# large motion (e.g. fetal): keep SHARD's spatial regularisation, otherwise poorly covered regions streak
+# large motion (e.g. fetal): keep SHARD's spatial regularisation, otherwise poorly covered regions streak,
+# and smooth the response as well, otherwise it rings at sharp tissue boundaries (see "Response smoothing")
 dwimotioncorrect_lore dwi.mif grad.txt mask.mif out --lore-rf lore/rf.mif --joint --mb 2 --sorder 2,1 \
-                      --rec-reg 0.005 --rec-zreg 0.001
+                      --rec-reg 0.005 --rec-zreg 0.001 --resp-reg 0.1
 
 # SHARD's own per-shell model through the same driver (comparison)
 dwimotioncorrect_lore dwi.mif grad.txt mask.mif out_shard --basis shard --lmax 8 --outliers gmm --mb 2 --sorder 2,1
@@ -234,6 +235,22 @@ The joint estimate closes about half of the gap between the fixed response and t
 adds no further accuracy, but cuts the share of clean slices that are wrongly down-weighted (14 → 9 % sparse,
 33 → 13 % dense).
 
+**Response smoothing (`--resp-reg λ`).** With `--rec-reg`, SHARD's Laplacian smooths the ODF coefficients c,
+but the per-voxel response R stays free. At a sharp boundary (ventricle next to corpus callosum) the smoothed c can
+no longer follow the edge, so R takes up the difference voxel by voxel. It overshoots on both sides, which shows as
+thin bright/dark bands parallel to the boundary in the corrected diffusion-weighted volumes. `--resp-reg` adds a
+penalty that pulls each voxel's response towards the mean of its 6 neighbours:
+
+&nbsp;&nbsp;&nbsp;&nbsp;(λ<sub>a</sub> / 2) · ‖ R<sub>v</sub> − mean<sub>u∈N(v)</sub> R<sub>u</sub> ‖²,
+&nbsp;&nbsp;λ<sub>a</sub> = λ · trace(H<sub>v</sub>) / trace(K K<sup>T</sup>)
+
+where H<sub>v</sub> is the voxel's local quadratic model of the data term and K maps its atom weights to the
+response. λ is therefore relative: λ = 1 weighs smoothness as much as the voxel's own data. The penalty is added
+to each voxel's NNLS problem with the neighbours' responses held at their current values (one Jacobi sweep per
+Newton step), and the line search accepts a step only if data misfit plus penalty decreases. The default, 0,
+leaves the method unchanged. Use it together with `--rec-reg`; λ = 0.1 is the recommended value (see
+[In vivo](#in-vivo)).
+
 **What it cannot do.**
 - **Identifiability:** each voxel has 163 atom weights but only 62 measurements over 13 shells. NNLS keeps the
   weights sparse and non-negative, so the broad shape of the response is identified, not fine distinctions between
@@ -363,6 +380,37 @@ On the 62-volume in vivo subset (multiband 2, field map), the final method keeps
 
 ---
 
+### Injected motion (validation without ground truth)
+
+Real data have no ground truth, so motion was *added* to the sub-01 data: every multiband shot was moved by a
+smooth rigid trajectory plus a few abrupt jumps (`inject_motion.py`, median 0.97 mm, 95th percentile 3.2 mm,
+plus slice dropouts). Each method is run on the original and on the moved data and scored against **its own**
+result on the original data, so the data's own motion, distortion and the method's model cancel. A second check
+leaves volumes out: on a 62-volume subset of the 311-volume acquisition, each final reconstruction predicts the
+249 volumes it never saw (held-out error, relative RMSE in the brain). No noise-floor correction was applied.
+
+| Sparse subset (62 volumes) | Consistency moved vs orig | ODF ACC | Motion error med / 95th (mm) | Slices wrongly down-weighted | Held-out error orig / moved |
+|---|---|---|---|---|---|
+| uncorrected | 17.4 % | 0.733 | 0.97 / 3.16 | – | – |
+| SHARD (per-shell, GMM outliers) | 6.7 % | 0.938 | 0.17 / 0.68 | 13.0 % | 13.3 / 15.1 % |
+| LoRE-SD joint | 7.0 % | 0.963 | 0.16 / 0.32 | 1.5 % | **9.6 / 10.9 %** |
+| + ODF smoothing (`--rec-reg`) | 6.2 % | 0.988 | 0.11 / 0.29 | 1.9 % | 11.1 / 12.1 % |
+| + response smoothing λ = 0.1 | **5.9 %** | 0.989 | **0.11 / 0.29** | 1.9 % | 10.9 / 12.1 % |
+| + response smoothing λ = 1 | 6.3 % | 0.991 | 0.13 / 0.29 | 2.7 % | 12.0 / 12.7 % |
+
+- Every LoRE-SD variant halves SHARD's 95th-percentile motion error and down-weights far fewer clean slices.
+- The unregularised joint model predicts unseen encodings best; spatial smoothing trades about 1.5 points of
+  held-out error for steadier motion estimates. For data with small motion, leave the smoothing off.
+- ODF smoothing alone leaves bands at sharp boundaries (below, 4th column). Response smoothing at λ = 0.1 removes
+  most of them, gives the most consistent result, and costs nothing in held-out error. λ = 1 over-smooths: blurrier
+  edges, worse held-out error, more slices down-weighted.
+
+![Ventricle bands](img/invivo_bands.png)
+
+*Sagittal crop around the lateral ventricle and corpus callosum, moved data. Top: b = 0; bottom: linear b = 2000.*
+
+---
+
 ## Options
 
 | Option | Default | Meaning |
@@ -377,7 +425,8 @@ On the 62-volume in vivo subset (multiband 2, field map), the final method keeps
 | `--volume-only` | off | volume-level correction only (for data that were already resampled) |
 | `--field map --fidx i` | none | B0 field map (Hz) on the DWI grid and the volume it is aligned to; phase encoding must be in the header |
 | `--sigma noise` | none | raw noise level (number or map): correct the Rician floor first |
-| `--rec-reg`, `--rec-zreg` | 0, 0 (response), 0.005, 0.001 (shard) | spatial regularisation of the reconstruction |
+| `--rec-reg`, `--rec-zreg` | 0, 0 (response), 0.005, 0.001 (shard) | spatial regularisation of the reconstruction (ODF / SH coefficients) |
+| `--resp-reg λ` | 0 | (`--joint`) smoothing of the per-voxel response towards its neighbours, relative to the data term; 0.1 with `--rec-reg` for large motion |
 | `--outliers robust\|gmm\|none`, `--outlier-threshold` | robust, 3 | slice outlier rule and its threshold (robust SDs) |
 | `--reg-target smooth\|raw`, `--reg-iter` | smooth, 10 | registration target and iterations |
 | `--epochs default\|long\|short` | default | 6, 8 or 3 epochs |
@@ -407,7 +456,8 @@ On the 62-volume in vivo subset (multiband 2, field map), the final method keeps
 - **Mask.** Use a brain mask in the data's frame, dilated by 1–2 voxels. Maternal or other non-brain tissue that
   moves differently pulls the registration towards its own motion.
 - **Large motion.** Without spatial regularisation, grid regions covered by few slices show streaks along the
-  slice planes. Use `--rec-reg 0.005 --rec-zreg 0.001`.
+  slice planes. Use `--rec-reg 0.005 --rec-zreg 0.001 --resp-reg 0.1`; the last option prevents bands at sharp
+  tissue boundaries that ODF smoothing alone causes. With small motion, no smoothing predicts unseen data best.
 - **ODF sharpness.** The joint response trades some high-order sharpness for accuracy: |l<sub>4</sub>| is about 30 %
   below the truth. For tractography, LoRE-SD's own response regularisation on the corrected data sharpens the ODFs,
   but overshoots the truth by about 40 %. Use `-reg 0` for microstructure.
@@ -422,6 +472,7 @@ The simulation, every run above, the scores and the figures are produced by the 
 - `scripts/sim/make_truth.py`, `make_shard_sim.py`, `evaluate_runs.py`;
 - `scripts/sim/run_report.sh`, which runs everything;
 - `report/`, which makes the figures and the full PDF report.
+- in vivo injection: `scripts/sim/inject_motion.py`, `run_invivo_motion.sh` (`RREG="0.1 1"` adds the response-smoothing runs, `KEEP_RECON=1` keeps the reconstruction), `evaluate_invivo_motion.py`, `predict_heldout.py`.
 
 `rician_correct`, `mifio.py` and `src/dwi/micro/atoms.h` are copies of the microfit versions; keep them in sync.
 The two diagrams are drawn by [`make_pipeline_svg.py`](make_pipeline_svg.py) and
